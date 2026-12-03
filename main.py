@@ -75,13 +75,17 @@ def build_parser():
     )
     parser.add_argument(
         "--input", "-i",
-        help="Inspect full network topology for a target (VM ID, Port ID, IP, FIP, MAC, or VM Name)",
+        help="Inspect full network topology for a target (VM ID, Port ID, Trunk ID, IP, FIP, MAC, or VM Name)",
     )
     parser.add_argument("--src", help="Source target for path trace (VM ID, Port ID, IP, MAC, or VM Name)")
     parser.add_argument("--dst", help="Destination target for path trace (VM ID, Port ID, internal or external IP)")
     parser.add_argument(
         "--both", "-b", action="store_true",
         help="Trace both Forward (SRC -> DST) and Reverse (DST -> SRC) paths and check route symmetry",
+    )
+    parser.add_argument(
+        "--trunk", action="store_true",
+        help="Expand all Neutron Trunk subports inside their parent port block during inspect",
     )
     parser.add_argument(
         "--sg-rules", action="store_true",
@@ -106,7 +110,7 @@ def main():
         if args.input:
             resolved = resolver.resolve(args.input, allow_external_ip=False)
             inspector = TopologyInspector(client)
-            data = inspector.inspect(resolved)
+            data = inspector.inspect(resolved, include_trunk=args.trunk)
             if args.json:
                 print(json.dumps(data, indent=2, default=str))
             else:

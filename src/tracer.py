@@ -41,15 +41,43 @@ class PathTracer:
     """
     Control-Plane L2/L3 Path Tracer for OpenStack.
     Supports: Same-L2, vRouter Connected/Static/ExtGW, Multi-NIC VyOS/FW Appliances,
-    Disabled-Gateway Transit Subnets, VRRP VIPs, and Security/Anti-Spoofing audits.
+    Neutron Trunk Parent & Subports, Disabled-Gateway Transit Subnets, VRRP VIPs,
+    and Security/Anti-Spoofing audits.
     """
 
     def __init__(self, client):
         self.client = client
 
+    def _is_vm_port(self, port):
+        owner = port.device_owner or ""
+        return owner.startswith("compute:") or owner == "trunk:subport"
+
+    def _format_trunk_tag(self, port):
+        trunk, role, sub_meta = self.client.find_trunk_by_port(port)
+        if not trunk:
+            return None
+        if role == "subport":
+            seg_type = (sub_meta or {}).get("segmentation_type", "vlan")
+            seg_id = (sub_meta or {}).get("segmentation_id")
+            return f"SUBPORT ({seg_type}:{seg_id}) on trunk {fmt_entity(trunk.name, trunk.id)} | parent={trunk.port_id}"
+        if role == "parent":
+            return f"PARENT of trunk {fmt_entity(trunk.name, trunk.id)} ({len(trunk.sub_ports or [])} subports)"
+        return None
+
     def trace(self, src_resolved, dst_resolved):
         hops = []
         warnings = []
+
+        if src_resolved.get("type") == "trunk":
+            warnings.append(
+                f"Source input is a Trunk ID; tracing from its parent port. "
+                f"Pass a specific Subport ID or IP to --src if you want to trace a tagged VLAN subport."
+            )
+        if dst_resolved.get("type") == "trunk":
+            warnings.append(
+                f"Destination input is a Trunk ID; targeting its parent port. "
+                f"Pass a specific Subport ID or IP to --dst if you want to target a tagged VLAN subport."
+            )
 
         dst_ip = self._extract_primary_ip(dst_resolved, "DST", warnings)
         dst_vm = dst_resolved.get("server")
@@ -58,8 +86,9 @@ class PathTracer:
         src_port, src_ip, src_sub = self._select_source_port(
             src_resolved, dst_ip, dst_port, dst_resolved, warnings
         )
-        src_vm = src_resolved.get("server")
+        src_vm = src_resolved.get("server") or self.client.get_effective_server_for_port(src_port)
         src_net = self.client.get_network(src_port.network_id)
+        src_host = getattr(src_vm, "compute_host", None) or self.client.get_effective_host_for_port(src_port) or "N/A"
 
         self._audit_endpoint_port(src_port, "SOURCE", src_ip, warnings)
 
@@ -70,21 +99,26 @@ class PathTracer:
             "details": {
                 "vm": fmt_entity(src_vm.name, src_vm.id) if src_vm else fmt_entity(src_port.device_owner, src_port.device_id),
                 "project": fmt_entity(self.client.get_project_name(src_port.project_id), src_port.project_id),
-                "compute_host": getattr(src_vm, "compute_host", None) or src_port.binding_host_id or "N/A",
+                "compute_host": src_host,
             },
         })
 
         # HOP 2: Source Port
+        src_port_details = {
+            "port": fmt_entity(src_port.name, src_port.id),
+            "fixed_ip": src_ip,
+            "mac_address": src_port.mac_address,
+            "port_security": src_port.is_port_security_enabled,
+            "egress_sgs": self._get_sg_labels(src_port),
+        }
+        src_trunk_tag = self._format_trunk_tag(src_port)
+        if src_trunk_tag:
+            src_port_details["trunk"] = src_trunk_tag
+
         hops.append({
             "stage": "SOURCE_PORT",
             "title": f"Port: {src_port.name or src_port.id[:12]} ({src_ip})",
-            "details": {
-                "port": fmt_entity(src_port.name, src_port.id),
-                "fixed_ip": src_ip,
-                "mac_address": src_port.mac_address,
-                "port_security": src_port.is_port_security_enabled,
-                "egress_sgs": self._get_sg_labels(src_port),
-            },
+            "details": src_port_details,
         })
 
         # HOP 3: Source L2 Network / Subnet
@@ -102,11 +136,16 @@ class PathTracer:
 
         # CASE 1: Same L2 Subnet (Switching)
         if self._is_same_l2(src_port, src_sub, dst_port, dst_ip):
-            same_host = src_port.binding_host_id == dst_port.binding_host_id
+            dst_host = (
+                getattr(dst_vm, "compute_host", None)
+                or self.client.get_effective_host_for_port(dst_port)
+                or "N/A"
+            )
+            same_host = (src_host == dst_host) and (src_host != "N/A")
             hops.append({
                 "stage": "L2_FORWARD",
                 "title": "Local L2 Switching (Same Compute Host)" if same_host
-                else f"East-West L2 Tunnel ({src_port.binding_host_id} -> {dst_port.binding_host_id})",
+                else f"East-West L2 Tunnel ({src_host} -> {dst_host})",
                 "details": {
                     "encap": src_net.provider_network_type,
                     "segmentation_id": src_net.provider_segmentation_id,
@@ -187,37 +226,48 @@ class PathTracer:
 
             nh_port = matched_ports[0]
 
-            # BRANCH A: NEXT-HOP IS A VM APPLIANCE (VyOS / Firewall / VPN VM)
-            if nh_port.device_owner and nh_port.device_owner.startswith("compute:"):
-                appliance_vm = self.client.get_server(nh_port.device_id)
+            # BRANCH A: NEXT-HOP IS A VM APPLIANCE (regular compute port OR trunk:subport)
+            if self._is_vm_port(nh_port):
+                appliance_vm = self.client.get_effective_server_for_port(nh_port)
+                vm_id = appliance_vm.id if appliance_vm else nh_port.device_id
                 vm_name = appliance_vm.name if appliance_vm else "(unnamed)"
                 inferred_path = True
 
-                if nh_port.device_id in visited_vms:
-                    warnings.append(f"Routing loop detected at VM Appliance {fmt_entity(vm_name, nh_port.device_id)}.")
+                if vm_id and vm_id in visited_vms:
+                    warnings.append(f"Routing loop detected at VM Appliance {fmt_entity(vm_name, vm_id)}.")
                     return {"status": "ROUTING_LOOP_DETECTED", "hops": hops, "warnings": warnings}
-                visited_vms.add(nh_port.device_id)
+                if vm_id:
+                    visited_vms.add(vm_id)
 
                 ha_peers = []
                 if match_kind == "allowed_address_pair_vip" and len(matched_ports) > 1:
                     for p in matched_ports:
-                        peer_vm = self.client.get_server(p.device_id)
+                        peer_vm = self.client.get_effective_server_for_port(p)
+                        peer_id = peer_vm.id if peer_vm else p.device_id
                         ha_peers.append(
-                            f"{fmt_entity(peer_vm.name if peer_vm else 'N/A', p.device_id)} [port:{p.id[:8]}]"
+                            f"{fmt_entity(peer_vm.name if peer_vm else 'N/A', peer_id)} [port:{p.id[:8]}]"
                         )
 
                 self._audit_appliance_port(nh_port, vm_name, "INGRESS", src_ip, dst_ip, warnings)
 
+                app_host = (
+                    getattr(appliance_vm, "compute_host", None)
+                    or self.client.get_effective_host_for_port(nh_port)
+                    or "N/A"
+                )
                 app_details = {
-                    "vm": fmt_entity(vm_name, nh_port.device_id),
+                    "vm": fmt_entity(vm_name, vm_id),
                     "project": fmt_entity(self.client.get_project_name(nh_port.project_id), nh_port.project_id),
                     "ingress_port": fmt_entity(nh_port.name, nh_port.id),
                     "ingress_ip": next_hop_ip,
                     "matched_via": match_kind,
-                    "compute_host": getattr(appliance_vm, "compute_host", None) or nh_port.binding_host_id or "N/A",
+                    "compute_host": app_host,
                     "port_security": nh_port.is_port_security_enabled,
                     "allowed_pairs": [x.get("ip_address") for x in (nh_port.allowed_address_pairs or [])],
                 }
+                nh_trunk_tag = self._format_trunk_tag(nh_port)
+                if nh_trunk_tag:
+                    app_details["trunk"] = nh_trunk_tag
                 if ha_peers:
                     app_details["ha_vip_members"] = ha_peers
 
@@ -227,15 +277,19 @@ class PathTracer:
                     "details": app_details,
                 })
 
-                if dst_vm and nh_port.device_id == dst_vm.id:
+                if dst_vm and vm_id == dst_vm.id:
                     return {"status": "REACHED_INTERNAL_L3", "hops": hops, "warnings": warnings}
 
-                egress = self._infer_appliance_egress(
-                    nh_port.device_id, nh_port, dst_ip, dst_port, dst_resolved, visited_routers
+                egress = (
+                    self._infer_appliance_egress(
+                        vm_id, nh_port, dst_ip, dst_port, dst_resolved, visited_routers
+                    )
+                    if vm_id
+                    else None
                 )
                 if not egress:
                     warnings.append(
-                        f"Stopped at VM Appliance '{vm_name}' ({nh_port.device_id}): OpenStack API cannot find an egress NIC "
+                        f"Stopped at VM Appliance '{vm_name}' ({vm_id}): OpenStack API cannot find an egress NIC "
                         f"directly connected or routed via vRouter to {dst_ip}. Check routing table inside '{vm_name}' OS."
                     )
                     return {"status": "STOPPED_AT_VM_APPLIANCE", "hops": hops, "warnings": warnings}
@@ -250,19 +304,24 @@ class PathTracer:
                     f"({eg_reason}). OpenStack API cannot verify routing/firewall inside '{vm_name}' OS."
                 )
 
+                eg_details = {
+                    "vm": fmt_entity(vm_name, vm_id),
+                    "egress_port": fmt_entity(eg_port.name, eg_port.id),
+                    "egress_ip": eg_ip,
+                    "network": fmt_entity(eg_net.name, eg_net.id),
+                    "subnet": f"{fmt_entity(eg_sub.name, eg_sub.id)} [{eg_sub.cidr}]",
+                    "provider_type": f"{eg_net.provider_network_type} (seg_id={eg_net.provider_segmentation_id})",
+                    "port_security": eg_port.is_port_security_enabled,
+                    "inference_reason": eg_reason,
+                }
+                eg_trunk_tag = self._format_trunk_tag(eg_port)
+                if eg_trunk_tag:
+                    eg_details["trunk"] = eg_trunk_tag
+
                 hops.append({
                     "stage": "VM_APPLIANCE_EGRESS",
                     "title": f"Inferred Egress NIC on {vm_name} -> Net: {eg_net.name} ({eg_sub.cidr})",
-                    "details": {
-                        "vm": fmt_entity(vm_name, nh_port.device_id),
-                        "egress_port": fmt_entity(eg_port.name, eg_port.id),
-                        "egress_ip": eg_ip,
-                        "network": fmt_entity(eg_net.name, eg_net.id),
-                        "subnet": f"{fmt_entity(eg_sub.name, eg_sub.id)} [{eg_sub.cidr}]",
-                        "provider_type": f"{eg_net.provider_network_type} (seg_id={eg_net.provider_segmentation_id})",
-                        "port_security": eg_port.is_port_security_enabled,
-                        "inference_reason": eg_reason,
-                    },
+                    "details": eg_details,
                 })
 
                 if eg_reason == "DIRECT_L2_TO_DST" and dst_port:
@@ -444,14 +503,14 @@ class PathTracer:
         for p in self.client.get_ports_on_network(net_id):
             if p.id == exclude_port_id:
                 continue
-            if not (p.device_owner and p.device_owner.startswith("compute:")):
+            if not self._is_vm_port(p):
                 continue
             if p.is_port_security_enabled and not p.allowed_address_pairs:
                 continue
             for f in (p.fixed_ips or []):
                 if f.get("subnet_id") == sub_id:
-                    vm = self.client.get_server(p.device_id)
-                    vm_name = vm.name if vm else p.device_id[:8]
+                    vm = self.client.get_effective_server_for_port(p)
+                    vm_name = vm.name if vm else (p.device_id[:8] if p.device_id else p.id[:8])
                     candidates.append(f"{vm_name} ({f['ip_address']}, port:{p.id[:8]})")
                     break
         return candidates
@@ -463,7 +522,7 @@ class PathTracer:
             return port, ip_entry["ip_address"], self.client.get_subnet(ip_entry["subnet_id"])
 
         server = resolved.get("server")
-        ports = self.client.get_ports_by_device(server.id)
+        ports = self.client.get_all_ports_for_vm(server.id)
         if not ports:
             raise ValueError(f"VM {fmt_entity(server.name, server.id)} has no attached network ports.")
 
@@ -545,7 +604,7 @@ class PathTracer:
         return p, fip["ip_address"], self.client.get_subnet(fip["subnet_id"])
 
     def _infer_appliance_egress(self, vm_id, ingress_port, dst_ip, dst_port, dst_resolved, visited_routers):
-        all_ports = self.client.get_ports_by_device(vm_id)
+        all_ports = self.client.get_all_ports_for_vm(vm_id)
         other_ports = [p for p in all_ports if p.id != ingress_port.id and p.fixed_ips]
 
         if dst_port:
@@ -642,12 +701,12 @@ class PathTracer:
             return resolved["ip"]
         server = resolved.get("server")
         if server:
-            ports = self.client.get_ports_by_device(server.id)
+            ports = self.client.get_all_ports_for_vm(server.id)
             if not ports or not ports[0].fixed_ips:
                 raise ValueError(f"{label} VM {fmt_entity(server.name, server.id)} has no IP assigned.")
             if len(ports) > 1:
                 warnings.append(
-                    f"{label} VM '{server.name}' has {len(ports)} NICs; using first IP "
+                    f"{label} VM '{server.name}' has {len(ports)} NICs/subports; using first IP "
                     f"{ports[0].fixed_ips[0]['ip_address']}. Pass a specific Port ID or IP to target another NIC."
                 )
             return ports[0].fixed_ips[0]["ip_address"]
@@ -657,7 +716,7 @@ class PathTracer:
         if resolved.get("port"):
             return resolved["port"]
         if resolved.get("server"):
-            for p in self.client.get_ports_by_device(resolved["server"].id):
+            for p in self.client.get_all_ports_for_vm(resolved["server"].id):
                 for f in (p.fixed_ips or []):
                     if f["ip_address"] == target_ip:
                         return p
@@ -710,24 +769,36 @@ class PathTracer:
         self._append_dest_hops(hops, dst_port, dst_vm, dst_ip, warnings)
 
     def _append_dest_hops(self, hops, dst_port, dst_vm, dst_ip, warnings):
+        eff_vm = dst_vm or self.client.get_effective_server_for_port(dst_port)
+        eff_host = (
+            getattr(eff_vm, "compute_host", None)
+            or self.client.get_effective_host_for_port(dst_port)
+            or "N/A"
+        )
         self._audit_endpoint_port(dst_port, "DEST", dst_ip, warnings)
+
+        dst_port_details = {
+            "port": fmt_entity(dst_port.name, dst_port.id),
+            "fixed_ip": dst_ip,
+            "mac_address": dst_port.mac_address,
+            "port_security": dst_port.is_port_security_enabled,
+            "ingress_sgs": self._get_sg_labels(dst_port),
+        }
+        dst_trunk_tag = self._format_trunk_tag(dst_port)
+        if dst_trunk_tag:
+            dst_port_details["trunk"] = dst_trunk_tag
+
         hops.append({
             "stage": "DEST_PORT",
             "title": f"Dest Port: {dst_port.name or dst_port.id[:12]} ({dst_ip})",
-            "details": {
-                "port": fmt_entity(dst_port.name, dst_port.id),
-                "fixed_ip": dst_ip,
-                "mac_address": dst_port.mac_address,
-                "port_security": dst_port.is_port_security_enabled,
-                "ingress_sgs": self._get_sg_labels(dst_port),
-            },
+            "details": dst_port_details,
         })
         hops.append({
             "stage": "DEST_ENDPOINT",
-            "title": f"Dest VM: {dst_vm.name}" if dst_vm else f"Dest Device: {dst_port.device_owner}",
+            "title": f"Dest VM: {eff_vm.name}" if eff_vm else f"Dest Device: {dst_port.device_owner}",
             "details": {
-                "vm": fmt_entity(dst_vm.name, dst_vm.id) if dst_vm else fmt_entity(dst_port.device_owner, dst_port.device_id),
+                "vm": fmt_entity(eff_vm.name, eff_vm.id) if eff_vm else fmt_entity(dst_port.device_owner, dst_port.device_id),
                 "project": fmt_entity(self.client.get_project_name(dst_port.project_id), dst_port.project_id),
-                "compute_host": getattr(dst_vm, "compute_host", None) or dst_port.binding_host_id or "N/A",
+                "compute_host": eff_host,
             },
         })

@@ -9,8 +9,124 @@ class C:
     MAGENTA = "\033[35m"
 
 
+def _format_aap_inline(sp):
+    aap_list = sp.get("allowed_address_pairs") or []
+    if not aap_list:
+        return f"{C.DIM}None{C.RESET}"
+    port_mac = (sp.get("mac_address") or "").lower()
+    items = []
+    for pair in aap_list:
+        ip_val = pair.get("ip_address", "N/A")
+        mac_val = pair.get("mac_address")
+        if mac_val and mac_val.lower() != port_mac:
+            items.append(f"{C.YELLOW}{ip_val}{C.RESET}({C.MAGENTA}{mac_val}{C.RESET})")
+        else:
+            items.append(f"{C.YELLOW}{ip_val}{C.RESET}")
+    return ", ".join(items)
+
+
+def _format_sg_summary(port_dict):
+    sgs = port_dict.get("security_groups", [])
+    if port_dict["port_security_enabled"] and not sgs:
+        return f"{C.RED}NONE (DEFAULT DENY ALL!){C.RESET}"
+    if not port_dict["port_security_enabled"]:
+        return f"{C.DIM}N/A (PortSec OFF){C.RESET}"
+    return ", ".join(f"{sg['name']} ({sg['id'][:8]}, {sg['rule_count']}r)" for sg in sgs)
+
+
+def _print_nested_subports(subports, trunk_meta, show_sg_rules=False):
+    total = trunk_meta.get("subport_count", len(subports))
+    shown = len(subports)
+
+    if total == 0:
+        print(f"     └── Trunk Subports : {C.DIM}(0 subports){C.RESET}")
+        return
+
+    if shown == 0:
+        print(
+            f"     └── Trunk Subports : {C.YELLOW}{total} hidden{C.RESET} "
+            f"{C.DIM}(pass --trunk to expand){C.RESET}"
+        )
+        return
+
+    if trunk_meta.get("showing_only_focused") and shown < total:
+        hdr_note = f"{C.YELLOW}{shown}/{total} - queried only; pass --trunk for all{C.RESET}"
+    else:
+        hdr_note = f"{C.CYAN}{shown}/{total}{C.RESET}"
+
+    print(f"     └── Trunk Subports ({hdr_note}):")
+
+    for s_idx, sp in enumerate(subports):
+        is_last = (s_idx == len(subports) - 1)
+        branch = "└──" if is_last else "├──"
+        cont = "    " if is_last else "│   "
+        sp_trunk = sp.get("trunk") or {}
+        seg_str = f"{sp_trunk.get('segmentation_type', 'vlan')}:{sp_trunk.get('segmentation_id')}"
+
+        st = sp["status"]
+        st_color = C.GREEN if st == "ACTIVE" else C.RED
+        focus_tag = f" {C.MAGENTA}<-- {sp.get('focus_label') or 'QUERIED SUBPORT'}{C.RESET}" if sp["is_focused"] else ""
+
+        print(
+            f"         {branch} {C.CYAN}[{seg_str}]{C.RESET} {C.BOLD}{sp['name']}{C.RESET} ({sp['id']}) "
+            f"| {st_color}{st}{C.RESET} | mac={sp['mac_address']}{focus_tag}"
+        )
+
+        net = sp["network"]
+        net_line = (
+            f"{C.CYAN}{net.get('name', 'N/A')}{C.RESET} ({net['id']}) "
+            f"[{net.get('type')}:{net.get('segmentation_id')}, mtu={net.get('mtu')}]"
+        )
+        print(f"         {cont}├── Network  : {net_line}")
+
+        fips_fixed = sp.get("fixed_ips") or []
+        if not fips_fixed:
+            print(f"         {cont}├── Fixed IP : {C.DIM}(None - L2 only){C.RESET}")
+        for fip in fips_fixed:
+            sub = fip["subnet"]
+            gw_str = sub.get("gateway_ip") or f"{C.YELLOW}DISABLED{C.RESET}"
+            print(
+                f"         {cont}├── Fixed IP : {C.BOLD}{C.GREEN}{fip['ip_address']}{C.RESET} "
+                f"| Subnet: {sub.get('name', 'N/A')} ({sub['id']}) [{sub.get('cidr', 'N/A')} | GW: {gw_str}]"
+            )
+            if sub.get("host_routes"):
+                print(f"         {cont}├── HostRts  : {sub['host_routes']}")
+            for r in fip.get("routers", []):
+                gw = r.get("external_gateway")
+                ext_txt = ""
+                if gw:
+                    gw_ips = [x.get("ip_address") for x in gw.get("external_fixed_ips", [])]
+                    ext_txt = f" | ExtGW: {gw['network_name']} (SNAT={gw['enable_snat']}, {gw_ips})"
+                print(
+                    f"         {cont}├── vRouter  : {C.YELLOW}{r['name']}{C.RESET} ({r['id']}) "
+                    f"@ {r['interface_ip']}{ext_txt}"
+                )
+                if r.get("static_routes"):
+                    print(f"         {cont}├── Routes   : {r['static_routes']}")
+
+        if sp.get("floating_ips"):
+            fip_txt = ", ".join(f"{C.GREEN}{f['ip']}{C.RESET}->{f['fixed_ip']}" for f in sp["floating_ips"])
+            print(f"         {cont}├── Float IP : {fip_txt}")
+
+        psec_txt = f"{C.GREEN}ON{C.RESET}" if sp["port_security_enabled"] else f"{C.RED}OFF{C.RESET}"
+        aap_txt = _format_aap_inline(sp)
+        sg_txt = _format_sg_summary(sp)
+        print(f"         {cont}└── Sec/AAP  : PortSec={psec_txt} | AAP=[{aap_txt}] | SGs={sg_txt}")
+
+        if show_sg_rules and sp.get("security_groups"):
+            for sg in sp["security_groups"]:
+                print(f"         {cont}    [{sg['name']} ({sg['id']})]")
+                for rule in sg["rules"]:
+                    print(
+                        f"         {cont}      - {rule['direction']:7s} | {rule['ethertype']:4s} | "
+                        f"{rule['protocol']:5s} | port:{rule['port_range']:11s} | remote:{rule['remote']}"
+                    )
+
+
 def print_inspect(data, show_sg_rules=False):
     vm = data.get("vm")
+    trunk_hdr = data.get("trunk")
+
     print(f"\n{C.BOLD}{C.CYAN}{'='*82}")
     print(f"  OPENSTACK TOPOLOGY INSPECTOR  (matched_by: {data.get('matched_by')})")
     print(f"{'='*82}{C.RESET}")
@@ -22,6 +138,13 @@ def print_inspect(data, show_sg_rules=False):
         print(f"  Status       : {status_color}{vm['status']}{C.RESET}   | Flavor: {vm['flavor']}")
         print(f"  Project      : {vm['project_name']} ({vm['project_id']})")
         print(f"  Compute Host : {C.YELLOW}{vm['compute_host']}{C.RESET}   | AZ: {vm['availability_zone']}")
+    elif trunk_hdr:
+        t_color = C.GREEN if trunk_hdr["status"] == "ACTIVE" else C.YELLOW
+        print(f"{C.YELLOW}[UNBOUND TRUNK]{C.RESET} Trunk parent port is not attached to any Compute VM.")
+        print(f"  Trunk        : {C.BOLD}{trunk_hdr['name']}{C.RESET} ({trunk_hdr['id']})")
+        print(f"  Status       : {t_color}{trunk_hdr['status']}{C.RESET}   | Subports: {trunk_hdr['subport_count']}")
+        print(f"  Project      : {trunk_hdr['project_name']} ({trunk_hdr['project_id']})")
+        print(f"  Parent Port  : {trunk_hdr['parent_port_id']}")
     else:
         print(f"{C.YELLOW}[STANDALONE PORT]{C.RESET} Port is not attached to a Compute VM.")
 
@@ -29,18 +152,45 @@ def print_inspect(data, show_sg_rules=False):
     print(f"\n{C.BOLD}[NETWORK INTERFACES / PORTS ({len(ports)})]{C.RESET}")
 
     for idx, p in enumerate(ports, 1):
-        focus_tag = f" {C.MAGENTA}<-- QUERIED PORT{C.RESET}" if p["is_focused"] else ""
+        t_info = p.get("trunk")
+        is_trunk_parent = bool(t_info and t_info.get("role") == "parent")
+        focus_tag = f" {C.MAGENTA}<-- {p.get('focus_label') or 'QUERIED PORT'}{C.RESET}" if p["is_focused"] else ""
         p_status = p["status"]
         p_status_color = C.GREEN if p_status == "ACTIVE" else C.RED
         psec = f"{C.GREEN}ENABLED{C.RESET}" if p["port_security_enabled"] else f"{C.RED}DISABLED{C.RESET}"
 
-        print(f"\n  {C.BOLD}#{idx} Port : {p['name']} ({p['id']}){C.RESET}{focus_tag}")
+        if is_trunk_parent:
+            header = f"{C.BOLD}#{idx} [TRUNK PARENT] Port : {p['name']} ({p['id']}){C.RESET}{focus_tag}"
+        else:
+            header = f"{C.BOLD}#{idx} Port : {p['name']} ({p['id']}){C.RESET}{focus_tag}"
+
+        print(f"\n  {header}")
+
+        if is_trunk_parent:
+            t_st_color = C.GREEN if t_info["status"] == "ACTIVE" else C.RED
+            print(
+                f"     ├── Trunk          : {C.CYAN}{t_info['name']}{C.RESET} ({t_info['id']}) "
+                f"| status={t_st_color}{t_info['status']}{C.RESET} | subports={t_info['subport_count']}"
+            )
+        elif t_info and t_info.get("role") == "subport":
+            seg_str = f"{t_info.get('segmentation_type', 'vlan')}:{t_info.get('segmentation_id')}"
+            print(
+                f"     ├── Trunk Role     : {C.CYAN}SUBPORT ({seg_str}){C.RESET} of {t_info['name']} ({t_info['id']}) "
+                f"| parent={t_info['parent_port_id']}"
+            )
+
+        b = p["binding"]
+        if b.get("inherited_host"):
+            host_str = f"{C.YELLOW}{b['effective_host']}{C.RESET} {C.DIM}(via parent){C.RESET}"
+        else:
+            host_str = f"{b.get('host')}"
+
         print(f"     ├── Status / Owner : {p_status_color}{p_status}{C.RESET} | {p['device_owner']}")
         print(f"     ├── Project        : {p['project_name']} ({p['project_id']})")
-        print(f"     ├── MAC / Binding  : {p['mac_address']} | host={p['binding']['host']} ({p['binding']['vif_type']})")
+        print(f"     ├── MAC / Binding  : {p['mac_address']} | host={host_str} ({b['vif_type']})")
         print(f"     ├── Port Security  : {psec}")
 
-        # Always display Allowed Address Pairs (show None explicitly when empty)
+        # Always display Allowed Address Pairs
         aap_list = p.get("allowed_address_pairs") or []
         if aap_list:
             note = "" if p["port_security_enabled"] else f" {C.DIM}(ignored: port security disabled){C.RESET}"
@@ -103,6 +253,10 @@ def print_inspect(data, show_sg_rules=False):
                 if r.get("static_routes"):
                     print(f"     │       └── Routes : {r['static_routes']}")
 
+        # If this is a Trunk Parent, Security Groups is followed by the nested Trunk Subports branch
+        sg_branch = "├──" if is_trunk_parent else "└──"
+        sg_cont = "│   " if is_trunk_parent else "    "
+
         sgs = p.get("security_groups", [])
         if p["port_security_enabled"] and not sgs:
             sg_summary = f"{C.RED}NONE (DEFAULT DENY ALL!){C.RESET}"
@@ -110,16 +264,20 @@ def print_inspect(data, show_sg_rules=False):
             sg_summary = f"{C.DIM}N/A (Port Security Disabled){C.RESET}"
         else:
             sg_summary = ", ".join(f"{sg['name']} ({sg['id'][:8]}, {sg['rule_count']} rules)" for sg in sgs)
-        print(f"     └── Sec Groups     : {sg_summary}")
+        print(f"     {sg_branch} Sec Groups     : {sg_summary}")
 
         if show_sg_rules and sgs:
             for sg in sgs:
-                print(f"         [{sg['name']} ({sg['id']})]")
+                print(f"     {sg_cont}[{sg['name']} ({sg['id']})]")
                 for rule in sg["rules"]:
                     print(
-                        f"           - {rule['direction']:7s} | {rule['ethertype']:4s} | "
+                        f"     {sg_cont}  - {rule['direction']:7s} | {rule['ethertype']:4s} | "
                         f"{rule['protocol']:5s} | port:{rule['port_range']:11s} | remote:{rule['remote']}"
                     )
+
+        if is_trunk_parent:
+            _print_nested_subports(p.get("subports", []), t_info, show_sg_rules=show_sg_rules)
+
     print()
 
 

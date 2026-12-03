@@ -3,7 +3,7 @@ from openstack.exceptions import ResourceNotFound, SDKException
 
 
 class OSClient:
-    """OpenStackSDK wrapper with filtered queries and in-memory session caching."""
+    """OpenStackSDK wrapper with filtered queries, trunk resolution, and in-memory caching."""
 
     def __init__(self):
         self.conn = openstack.connect()
@@ -16,6 +16,8 @@ class OSClient:
         self._ports_by_id = {}
         self._ports_by_net = {}
         self._ports_by_device = {}
+        self._trunks = {}
+        self._all_trunks = None
 
     def get_project_name(self, project_id):
         if not project_id:
@@ -47,6 +49,105 @@ class OSClient:
             except ResourceNotFound:
                 self._ports_by_id[port_id] = None
         return self._ports_by_id[port_id]
+
+    def get_trunk(self, trunk_id):
+        if not trunk_id:
+            return None
+        if trunk_id not in self._trunks:
+            try:
+                self._trunks[trunk_id] = self.conn.network.get_trunk(trunk_id)
+            except (ResourceNotFound, SDKException):
+                self._trunks[trunk_id] = None
+        return self._trunks[trunk_id]
+
+    def get_all_trunks(self):
+        if self._all_trunks is None:
+            try:
+                self._all_trunks = list(self.conn.network.trunks())
+                for t in self._all_trunks:
+                    self._trunks[t.id] = t
+            except SDKException:
+                self._all_trunks = []
+        return self._all_trunks
+
+    def find_trunk_by_port(self, port):
+        """
+        Resolve trunk membership for a port without unnecessary API overhead.
+        Returns tuple: (trunk_obj, role ['parent'|'subport'|None], subport_meta dict|None)
+        """
+        if not port:
+            return None, None, None
+
+        # Fast path 1: Parent port exposes trunk_details directly
+        td = getattr(port, "trunk_details", None)
+        if td and td.get("trunk_id"):
+            trunk = self.get_trunk(td["trunk_id"])
+            return trunk, "parent", None
+
+        # Fast path 2: Subport (device_owner == 'trunk:subport')
+        if port.device_owner == "trunk:subport":
+            if port.device_id:
+                t = self.get_trunk(port.device_id)
+                if t:
+                    for sp in (t.sub_ports or []):
+                        if sp.get("port_id") == port.id:
+                            return t, "subport", sp
+
+            # Standard Neutron leaves subport device_id empty -> scan cached trunks
+            for t in self.get_all_trunks():
+                for sp in (t.sub_ports or []):
+                    if sp.get("port_id") == port.id:
+                        return t, "subport", sp
+
+        return None, None, None
+
+    def get_effective_server_for_port(self, port):
+        """Return the owning Compute VM for a port, traversing subport -> trunk -> parent -> VM."""
+        if not port:
+            return None
+        if port.device_owner == "trunk:subport":
+            trunk, _, _ = self.find_trunk_by_port(port)
+            if trunk and trunk.port_id:
+                parent_port = self.get_port(trunk.port_id)
+                if parent_port and parent_port.device_id:
+                    return self.get_server(parent_port.device_id)
+            return None
+        if port.device_id:
+            return self.get_server(port.device_id)
+        return None
+
+    def get_effective_host_for_port(self, port):
+        """Return binding host ID, falling back to parent port's host for trunk subports."""
+        if not port:
+            return None
+        if port.binding_host_id:
+            return port.binding_host_id
+        if port.device_owner == "trunk:subport":
+            trunk, _, _ = self.find_trunk_by_port(port)
+            if trunk and trunk.port_id:
+                parent_port = self.get_port(trunk.port_id)
+                if parent_port:
+                    return parent_port.binding_host_id
+        return None
+
+    def get_all_ports_for_vm(self, server_id):
+        """Return all directly bound ports PLUS any trunk subports attached to the VM's parent ports."""
+        base_ports = self.get_ports_by_device(server_id)
+        all_ports = list(base_ports)
+        seen = {p.id for p in base_ports}
+
+        for p in base_ports:
+            td = getattr(p, "trunk_details", None)
+            if not td:
+                continue
+            for sp in (td.get("sub_ports") or []):
+                sp_id = sp.get("port_id")
+                if sp_id and sp_id not in seen:
+                    sp_port = self.get_port(sp_id)
+                    if sp_port:
+                        all_ports.append(sp_port)
+                        seen.add(sp_id)
+        return all_ports
 
     def get_network(self, network_id):
         if not network_id:

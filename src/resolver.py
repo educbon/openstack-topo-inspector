@@ -1,5 +1,6 @@
 import ipaddress
 import re
+from openstack.exceptions import SDKException
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -16,27 +17,58 @@ def is_ip(value):
 
 
 class TargetResolver:
-    """Resolve any target identifier (Port ID, VM ID, IP, FIP, MAC, VM Name) into a standard dict."""
+    """Resolve Port ID, VM ID, Trunk ID, IP, FIP, MAC, VM Name, or Trunk Name."""
 
     def __init__(self, client):
         self.client = client
         self.conn = client.conn
 
+    def _build_port_result(self, port, default_match_by, ip_override=None, extra=None):
+        trunk, role, sub_meta = self.client.find_trunk_by_port(port)
+        server = self.client.get_effective_server_for_port(port)
+
+        matched_by = default_match_by
+        if default_match_by == "port_id":
+            if role == "parent":
+                matched_by = "trunk_parent_port_id"
+            elif role == "subport":
+                matched_by = "trunk_subport_id"
+
+        res = {
+            "type": "port",
+            "port": port,
+            "server": server,
+            "trunk": trunk,
+            "trunk_role": role,
+            "subport_meta": sub_meta,
+            "ip": ip_override or (port.fixed_ips[0]["ip_address"] if port.fixed_ips else None),
+            "matched_by": matched_by,
+        }
+        if extra:
+            res.update(extra)
+        return res
+
+    def _build_trunk_result(self, trunk, matched_by):
+        parent_port = self.client.get_port(trunk.port_id) if trunk.port_id else None
+        server = self.client.get_effective_server_for_port(parent_port) if parent_port else None
+        return {
+            "type": "trunk",
+            "trunk": trunk,
+            "trunk_role": "trunk",
+            "port": parent_port,
+            "server": server,
+            "ip": parent_port.fixed_ips[0]["ip_address"] if (parent_port and parent_port.fixed_ips) else None,
+            "matched_by": matched_by,
+        }
+
     def resolve(self, raw_input, allow_external_ip=False):
         val = raw_input.strip()
 
-        # 1. UUID -> try Port first, then VM
+        # 1. UUID -> Port -> VM -> Trunk
         if UUID_RE.match(val):
             port = self.client.get_port(val)
             if port:
-                server = self.client.get_server(port.device_id) if port.device_id else None
-                return {
-                    "type": "port",
-                    "port": port,
-                    "server": server,
-                    "ip": port.fixed_ips[0]["ip_address"] if port.fixed_ips else None,
-                    "matched_by": "port_id",
-                }
+                return self._build_port_result(port, "port_id")
 
             server = self.client.get_server(val)
             if server:
@@ -44,52 +76,46 @@ class TargetResolver:
                     "type": "vm",
                     "server": server,
                     "port": None,
+                    "trunk": None,
                     "ip": None,
                     "matched_by": "vm_id",
                 }
-            raise ValueError(f"No Port or VM found with UUID: {val}")
+
+            trunk = self.client.get_trunk(val)
+            if trunk:
+                return self._build_trunk_result(trunk, "trunk_id")
+
+            raise ValueError(f"No Port, VM, or Trunk found with UUID: {val}")
 
         # 2. MAC Address
         if MAC_RE.match(val):
             ports = list(self.conn.network.ports(mac_address=val.lower()))
             if not ports:
                 raise ValueError(f"No Port found with MAC address: {val}")
-            port = ports[0]
-            server = self.client.get_server(port.device_id) if port.device_id else None
-            return {
-                "type": "port",
-                "port": port,
-                "server": server,
-                "ip": port.fixed_ips[0]["ip_address"] if port.fixed_ips else None,
-                "matched_by": "mac_address",
-            }
+            return self._build_port_result(ports[0], "mac_address")
 
         # 3. IP Address -> Floating IP first, then Fixed IP
         if is_ip(val):
             fip = self.client.find_fip_by_ip(val)
             if fip:
                 port = self.client.get_port(fip.port_id) if fip.port_id else None
-                server = self.client.get_server(port.device_id) if (port and port.device_id) else None
+                if port:
+                    return self._build_port_result(
+                        port, "floating_ip", ip_override=val, extra={"type": "fip", "fip": fip}
+                    )
                 return {
                     "type": "fip",
                     "fip": fip,
-                    "port": port,
-                    "server": server,
+                    "port": None,
+                    "server": None,
+                    "trunk": None,
                     "ip": val,
                     "matched_by": "floating_ip",
                 }
 
             ports = list(self.conn.network.ports(fixed_ips=f"ip_address={val}"))
             if len(ports) == 1:
-                port = ports[0]
-                server = self.client.get_server(port.device_id) if port.device_id else None
-                return {
-                    "type": "port",
-                    "port": port,
-                    "server": server,
-                    "ip": val,
-                    "matched_by": "fixed_ip",
-                }
+                return self._build_port_result(ports[0], "fixed_ip", ip_override=val)
             elif len(ports) > 1:
                 port_list = ", ".join(
                     f"{p.id} (project:{self.client.get_project_name(p.project_id)})"
@@ -105,6 +131,7 @@ class TargetResolver:
                     "type": "external_ip",
                     "server": None,
                     "port": None,
+                    "trunk": None,
                     "ip": val,
                     "matched_by": "external_ip",
                 }
@@ -117,6 +144,7 @@ class TargetResolver:
                 "type": "vm",
                 "server": servers[0],
                 "port": None,
+                "trunk": None,
                 "ip": None,
                 "matched_by": "vm_name",
             }
@@ -126,5 +154,19 @@ class TargetResolver:
                 for s in servers
             )
             raise ValueError(f"Found {len(servers)} VMs named '{val}': [{ids}]. Pass the exact VM ID.")
+
+        # 5. Fallback: Exact Trunk Name
+        try:
+            trunks = list(self.conn.network.trunks(name=val))
+            if len(trunks) == 1:
+                return self._build_trunk_result(trunks[0], "trunk_name")
+            elif len(trunks) > 1:
+                ids = ", ".join(
+                    f"{t.id} (project:{self.client.get_project_name(t.project_id)})"
+                    for t in trunks
+                )
+                raise ValueError(f"Found {len(trunks)} Trunks named '{val}': [{ids}]. Pass the exact Trunk ID.")
+        except SDKException:
+            pass
 
         raise ValueError(f"Unable to resolve target input: '{val}'")

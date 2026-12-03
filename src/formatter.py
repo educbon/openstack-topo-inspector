@@ -30,16 +30,35 @@ def print_inspect(data, show_sg_rules=False):
 
     for idx, p in enumerate(ports, 1):
         focus_tag = f" {C.MAGENTA}<-- QUERIED PORT{C.RESET}" if p["is_focused"] else ""
+        p_status = p["status"]
+        p_status_color = C.GREEN if p_status == "ACTIVE" else C.RED
         psec = f"{C.GREEN}ENABLED{C.RESET}" if p["port_security_enabled"] else f"{C.RED}DISABLED{C.RESET}"
+
         print(f"\n  {C.BOLD}#{idx} Port : {p['name']} ({p['id']}){C.RESET}{focus_tag}")
-        print(f"     ├── Status / Owner : {p['status']} | {p['device_owner']}")
+        print(f"     ├── Status / Owner : {p_status_color}{p_status}{C.RESET} | {p['device_owner']}")
         print(f"     ├── Project        : {p['project_name']} ({p['project_id']})")
         print(f"     ├── MAC / Binding  : {p['mac_address']} | host={p['binding']['host']} ({p['binding']['vif_type']})")
         print(f"     ├── Port Security  : {psec}")
 
-        if p["allowed_address_pairs"]:
-            aap = ", ".join(x.get("ip_address", "") for x in p["allowed_address_pairs"])
-            print(f"     ├── Allowed Pairs  : {C.YELLOW}{aap}{C.RESET}")
+        # Always display Allowed Address Pairs (show None explicitly when empty)
+        aap_list = p.get("allowed_address_pairs") or []
+        if aap_list:
+            note = "" if p["port_security_enabled"] else f" {C.DIM}(ignored: port security disabled){C.RESET}"
+            print(f"     ├── Allowed Pairs  : {C.YELLOW}{len(aap_list)} entry(s){C.RESET}{note}")
+            for a_idx, pair in enumerate(aap_list):
+                branch = "└──" if a_idx == len(aap_list) - 1 else "├──"
+                ip_val = pair.get("ip_address", "N/A")
+                mac_val = pair.get("mac_address")
+                if mac_val and mac_val.lower() != (p.get("mac_address") or "").lower():
+                    mac_str = f" | mac={C.MAGENTA}{mac_val} [CUSTOM MAC]{C.RESET}"
+                elif mac_val:
+                    mac_str = f" {C.DIM}| mac={mac_val} (port mac){C.RESET}"
+                else:
+                    mac_str = ""
+                print(f"     │   {branch} {C.YELLOW}{ip_val}{C.RESET}{mac_str}")
+        else:
+            empty_str = "(None)" if p["port_security_enabled"] else "(None - Port Security Disabled)"
+            print(f"     ├── Allowed Pairs  : {C.DIM}{empty_str}{C.RESET}")
 
         if p["floating_ips"]:
             for f in p["floating_ips"]:
